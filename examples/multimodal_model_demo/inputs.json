@@ -1,0 +1,82 @@
+[
+  {
+    "sample": "llm_inputs/sample_0",
+    "token_nums": 223
+  },
+  {
+    "sample": "llm_inputs/sample_1",
+    "token_nums": 245
+  },
+  {
+    "sample": "llm_inputs/sample_2",
+    "token_nums": 251
+  },
+  {
+    "sample": "llm_inputs/sample_3",
+    "token_nums": 218
+  },
+  {
+    "sample": "llm_inputs/sample_4",
+    "token_nums": 315
+  },
+  {
+    "sample": "llm_inputs/sample_5",
+    "token_nums": 335
+  },
+  {
+    "sample": "llm_inputs/sample_6",
+    "token_nums": 142
+  },
+  {
+    "sample": "llm_inputs/sample_7",
+    "token_nums": 135
+  },
+  {
+    "sample": "llm_inputs/sample_8",
+    "token_nums": 291
+  },
+  {
+    "sample": "llm_inputs/sample_9",
+    "token_nums": 227
+  },
+  {
+    "sample": "llm_inputs/sample_10",
+    "token_nums": 140
+  },
+  {
+    "sample": "llm_inputs/sample_11",
+    "token_nums": 140
+  },
+  {
+    "sample": "llm_inputs/sample_12",
+    "token_nums": 198
+  },
+  {
+    "sample": "llm_inputs/sample_13",
+    "token_nums": 214
+  },
+  {
+    "sample": "llm_inputs/sample_14",
+    "token_nums": 181
+  },
+  {
+    "sample": "llm_inputs/sample_15",
+    "token_nums": 182
+  },
+  {
+    "sample": "llm_inputs/sample_16",
+    "token_nums": 231
+  },
+  {
+    "sample": "llm_inputs/sample_17",
+    "token_nums": 248
+  },
+  {
+    "sample": "llm_inputs/sample_18",
+    "token_nums": 282
+  },
+  {
+    "sample": "llm_inputs/sample_19",
+    "token_nums": 312
+  }
+]

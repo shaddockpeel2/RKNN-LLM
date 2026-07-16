@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f6fb">
+  <title>Vision Desk · 本地视觉助手</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="应用信息">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <path d="M7 20.5 12.2 8l4.2 9.1L20 7l5 13.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M6 24.5h20" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div>
+          <strong>Vision Desk</strong>
+          <span>本地视觉助手</span>
+        </div>
+      </div>
+
+      <button class="new-chat-button" id="new-chat" type="button">
+        <span class="button-plus" aria-hidden="true">+</span>
+        新建对话
+      </button>
+
+      <div class="sidebar-note">
+        <span class="note-icon" aria-hidden="true">
+          <svg viewBox="0 0 20 20" fill="none">
+            <path d="M10 2.8a7.2 7.2 0 1 0 0 14.4 7.2 7.2 0 0 0 0-14.4Z" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M10 8.7v4.2M10 6.1v.1" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <p>图片和问题只在本次页面会话中处理，不会上传到云端。</p>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="runtime-chip">
+          <span class="status-dot" id="sidebar-status-dot"></span>
+          <span id="sidebar-status">正在连接模型</span>
+        </div>
+        <span class="runtime-name">Qwen3-VL · RK3588</span>
+      </div>
+    </aside>
+
+    <main class="main-panel">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">LOCAL MULTIMODAL SESSION</p>
+          <h1>和图片聊聊</h1>
+        </div>
+        <div class="connection-status" aria-live="polite">
+          <span class="status-dot" id="top-status-dot"></span>
+          <span id="top-status">连接中</span>
+        </div>
+      </header>
+
+      <section class="conversation" id="conversation" aria-live="polite">
+        <div class="welcome-card" id="welcome-card">
+          <div class="welcome-orb" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none">
+              <rect x="7" y="9" width="34" height="30" rx="8" stroke="currentColor" stroke-width="2"/>
+              <circle cx="17" cy="20" r="3" fill="currentColor"/>
+              <path d="m12 34 9-9 5 5 4-4 6 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <p class="welcome-kicker">QWEN3-VL · ON DEVICE</p>
+          <h2>把一张图片，变成一场对话</h2>
+          <p>上传图片，告诉我你想了解什么；也可以直接说“播放起风了”。模型运行在你的 RK3588 设备上。</p>
+        </div>
+      </section>
+
+      <section class="composer-wrap" aria-label="发送消息">
+        <div class="attachment-preview" id="attachment-preview" hidden>
+          <img id="attachment-image" alt="待发送的图片预览">
+          <div class="attachment-meta">
+            <strong id="attachment-name">已选择图片</strong>
+            <span>将随本条消息发送</span>
+          </div>
+          <button class="remove-attachment" id="remove-attachment" type="button" aria-label="移除图片">×</button>
+        </div>
+        <div class="voice-transcript" id="voice-transcript" hidden aria-live="polite">
+          <span class="voice-transcript-label" id="voice-transcript-label">正在听</span>
+          <span id="voice-transcript-text"></span>
+        </div>
+        <form class="composer" id="chat-form">
+          <button class="voice-button" id="voice-button" type="button" aria-label="开始语音输入" title="开始语音输入" disabled>
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="8.5" y="3.5" width="7" height="11" rx="3.5" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M8.5 21h7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <span class="sr-only">开始语音输入</span>
+          </button>
+          <label class="upload-button" for="image-input" title="添加图片">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 16V5m0 0L8.5 8.5M12 5l3.5 3.5M5 14.5v2.7A1.8 1.8 0 0 0 6.8 19h10.4a1.8 1.8 0 0 0 1.8-1.8v-2.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="sr-only">添加图片</span>
+          </label>
+          <input id="image-input" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+          <textarea id="message-input" rows="1" maxlength="64000" placeholder="输入问题，或说“播放一首歌”…" aria-label="问题"></textarea>
+          <button class="send-button" id="send-button" type="submit" aria-label="发送消息">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="m5 12 14-7-3.3 14-3.2-5.2L5 12Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+              <path d="m12.5 13.8 6.5-8.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </form>
+        <p class="composer-hint">支持图片问答，也支持自然语言控制板端音乐 · 点击麦克风，说完一句话后会自动发送 · 单条消息最多上传一张图片</p>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
