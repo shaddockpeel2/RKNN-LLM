@@ -1,159 +1,265 @@
-# Description
+# RKNN / RKLLM 本地多模态 Web Demo
 
-  RKLLM software stack can help users to quickly deploy AI models to Rockchip chips. The overall framework is as follows:
-    <center class="half">
-        <div style="background-color:#ffffff;">
-        <img src="res/framework.jpg" title="RKLLM"/>
-    </center>
+本项目基于 Rockchip 的 RKNN、RKLLM Runtime 和 RKLLM Toolkit，面向 RK3588 等 Rockchip NPU 平台运行本地大模型。
 
-  In order to use RKNPU, users need to first run the RKLLM-Toolkit tool on the computer, convert the trained model into an RKLLM format model, and then inference on the development board using the RKLLM C API.
+当前仓库重点验证的是一个 **Qwen3-VL-2B 局域网 Web Demo**：
 
-- RKLLM-Toolkit is a software development kit for users to perform model conversionand quantization on PC.
+- Qwen3-VL 在 RK3588 板端运行，支持图片问答和连续文字追问。
+- 电脑浏览器通过局域网访问板端 Web 页面，不依赖云端 API。
+- Python 标准库 Web 服务负责 HTTP、SSE 和会话管理。
+- 常驻 C++ worker 负责 RKNN 视觉编码和 RKLLM 推理。
+- 可选接入 Type-C/耳机麦克风，通过 Sherpa-Onnx + RKNN 完成流式中文 ASR。
+- 模型可以通过白名单工具控制板端音乐播放和停止。
 
-- RKLLM Runtime provides C/C++ programming interfaces for Rockchip NPU platform to help users deploy RKLLM models and accelerate the implementation of LLM applications.
+```text
+局域网浏览器
+      │ HTTP / SSE
+      ▼
+Python Web 网关
+      │ Unix socket
+      ▼
+C++ Qwen3-VL worker
+      ├── RKNN 视觉编码器
+      └── RKLLM Qwen3-VL-2B
 
-- RKNPU kernel driver is responsible for interacting with NPU hardware. It has been open source and can be found in the Rockchip kernel code.
+Type-C 麦克风 → 独立 ASR 进程 → 自动提交文本到 Web 网关
+```
 
-# Support Platform
+## 主要目录
 
-- RK3588 Series
-- RK3576 Series
-- RK3562 Series
-- RV1126B Series
+```text
+examples/multimodal_model_demo/web/
+├── server.py                 # Python Web 网关和 SSE API
+├── asr_service.py            # 独立 ASR 子进程
+├── tools.py                  # 白名单音乐工具
+├── worker/qwen3_vl_worker.cpp # RKNN + RKLLM 常驻 worker
+├── build-web.sh              # worker 构建脚本
+├── run-web.sh                # 板端启动脚本
+└── static/                   # 浏览器页面
 
-# Support Models
+doc/
+├── rk3588-qwen3-vl-web-reproduction.md # 完整复现和故障手册
+└── sherpa-onnx-rk3588-asr.md           # ASR 环境说明
+```
 
-- [x] [LLAMA models](https://huggingface.co/meta-llama) 
-- [x] [TinyLLAMA models](https://huggingface.co/TinyLlama) 
-- [x] [Qwen2/Qwen2.5/Qwen3/Qwen3.5](https://huggingface.co/Qwen)
-- [x] [Phi2/Phi3](https://huggingface.co/microsoft)
-- [x] [ChatGLM3-6B](https://huggingface.co/THUDM/chatglm3-6b/tree/103caa40027ebfd8450289ca2f278eac4ff26405)
-- [x] [Gemma2/Gemma3/Gemma3n/Gemma4](https://huggingface.co/google)
-- [x] [InternLM2 models](https://huggingface.co/collections/internlm/internlm2-65b0ce04970888799707893c)
-- [x] [MiniCPM3/MiniCPM4](https://huggingface.co/openbmb)
-- [x] [TeleChat2](https://huggingface.co/Tele-AI)
-- [x] [Qwen2-VL/Qwen3-VL](https://huggingface.co/Qwen)
-- [x] [MiniCPM-V-2_6](https://huggingface.co/openbmb/MiniCPM-V-2_6)
-- [x] [DeepSeek-R1-Distill](https://huggingface.co/collections/deepseek-ai/deepseek-r1-678e1e131c0169c0bc89728d)
-- [x] [Janus-Pro-1B](https://huggingface.co/deepseek-ai/Janus-Pro-1B)
-- [x] [InternVL2-1B/InternVL3-1B](https://huggingface.co/OpenGVLab)
-- [x] [SmolVLM/SmolLM3](https://huggingface.co/HuggingFaceTB)
-- [x] [RWKV7](https://huggingface.co/fla-hub)
-- [x] [DeepSeekOCR](https://huggingface.co/deepseek-ai/DeepSeek-OCR)
+## 当前限制
 
-# Quickstart
+第一版按单用户本地 Demo 设计：
 
-The easiest way to try it yourself is to download our multimodal vision model example, this demo runs entirely on your local device using **RKNN** (for vision) and **RKLLM** (for language). you can use your own images and ask questions about them. with **RKLLM**, all processing happens locally on your device-your data never leaves it.
+- 单用户、单上下文、请求串行处理。
+- 每轮最多上传一张图片。
+- 页面会话只保存在内存中，不提供数据库和登录。
+- 支持图片首问、纯文字追问、替换新图片和流式回答。
+- ASR 由网页按钮控制，不使用浏览器 `MediaRecorder`，不包含唤醒词。
+- 音乐工具仅允许 `play_music` 和 `stop_music`，不会执行模型生成的 Shell 命令。
+- 暂不包含 OCR、多人并发、历史持久化和取消生成。
 
-1. Download the pre-converted models and the demo executable (located in the `quickstart` directory) from the following [rkllm_model_zoo](https://console.box.lenovo.com/l/l0tXb8), use the fetch code: `rkllm`.
+## 快速复现
 
-2.  Open a terminal and push the demo and model files to your local device:
+以下步骤默认在 RK3588 板端执行，仓库路径为：
+
+```text
+/home/cat/rknn-llm-main
+```
+
+### 1. 准备依赖和模型
+
+需要准备：
+
+- RK3588 Linux 环境以及可用的 RKNN NPU 驱动。
+- `gcc`、`g++`、`cmake` 和 Python 3。
+- Qwen3-VL 视觉模型：
+  `examples/multimodal_model_demo/data/rknn/qwen3-vl_vision_rk3588.rknn`
+- Qwen3-VL 语言模型：
+  `examples/multimodal_model_demo/data/rkllm/qwen3-vl-2b-instruct_w8a8_rk3588.rkllm`
+- 如果播放音乐，需要安装 `mpv`。
+
+模型和运行库被根目录 `.gitignore` 忽略，不会随 GitHub 源码上传。可以将模型放到默认路径，也可以在启动时使用 `--vision-model` 和 `--llm-model` 指定其他绝对路径。
+
+检查模型：
 
 ```bash
-adb push ./demo_Linux_aarch64 /data
-adb push model.rkllm /data/demo_Linux_aarch64
-adb push model.rknn /data/demo_Linux_aarch64
+cd /home/cat/rknn-llm-main
+
+test -f examples/multimodal_model_demo/data/rknn/qwen3-vl_vision_rk3588.rknn
+
+test -f examples/multimodal_model_demo/data/rkllm/qwen3-vl-2b-instruct_w8a8_rk3588.rkllm
 ```
 
-3. Enter the demo directory and set up environment variables:
+### 2. 构建 Web worker
+
+直接在 RK3588 板端编译：
 
 ```bash
-adb shell
-cd /data/demo_Linux_aarch64
-export LD_LIBRARY_PATH=./lib
+cd /home/cat/rknn-llm-main/examples/multimodal_model_demo/web
+GCC_COMPILER=gcc ./build-web.sh
 ```
 
-4. Run the demo
+如果在开发机上使用交叉编译器：
 
 ```bash
-Usage: ./demo image_path encoder_model_path llm_model_path max_new_tokens max_context_len rknn_core_num platform [img_start] [img_end] [img_content]
-
-# for Qwen2.5-VL
-./demo demo.jpg ./qwen2_5_vl_3b_vision_rk3588.rknn ./qwen2.5-vl-3b-w8a8_level1_rk3588.rkllm 2048 4096 3 rk3588 "<|vision_start|>" "<|vision_end|>" "<|image_pad|>"
-
-# for Qwen3-VL
-./demo demo.jpg ./qwen3-vl-2b_vision_rk3588.rknn ./qwen3-vl-2b-instruct_w8a8_rk3588.rkllm 2048 4096 3 rk3588 "<|vision_start|>" "<|vision_end|>" "<|image_pad|>"
-
-# for Qwen3.5
-./demo demo.jpg ./Qwen3.5-0.8B_vision_rk3588.rknn ./Qwen3.5-0.8B_w8a8_rk3588.rkllm 2048 4096 3 rk3588 "<|vision_start|>" "<|vision_end|>" "<|image_pad|>"
-
-# for InternVL3
-./demo demo.jpg ./internvl3-1b_vision_fp16_rk3588.rknn ./internvl3-1b_w8a8_rk3588.rkllm 2048 4096 3 rk3588 "<img>" "</img>" "<IMG_CONTEXT>"
-
-# for DeepSeekOCR
-./demo demo.jpg ./deepseekocr_vision_rk3588.rknn ./deepseekocr_w8a8_rk3588.rkllm 2048 4096 3 rk3588 "" "" "<｜▁pad▁｜>"
+cd /home/cat/rknn-llm-main/examples/multimodal_model_demo/web
+GCC_COMPILER=aarch64-linux-gnu ./build-web.sh
 ```
 
-   `[img_start]`, `[img_end]`, and `[img_content]` need to be checked in the model’s configuration file.
+构建结果位于：
 
-   For example, in **InternVL3**, you can find them in `modeling_internvl_chat.py` as shown below:
-
-   ```
-   def chat(self, tokenizer, pixel_values, question, generation_config, history=None, return_history=False,
-            num_patches_list=None, IMG_START_TOKEN='<img>', IMG_END_TOKEN='</img>', IMG_CONTEXT_TOKEN='<IMG_CONTEXT>',
-            verbose=False):
-   ```
-
-# Model Performance
-
-1.  [Benchmark](https://github.com/airockchip/rknn-llm/tree/main/benchmark.md) results of common LLMs.
-
-# **Performance Testing Methods**
-
-1. Run the frequency-setting script from the `scripts` directory on the target platform.
-2. Execute `export RKLLM_LOG_LEVEL=1` on the device to log model inference performance and memory usage.
-3. Use the `eval_perf_watch_cpu.sh` script to measure CPU utilization.
-4. Use the `eval_perf_watch_npu.sh` script to measure NPU utilization.
-
-# Download
-
-1. You can download the **latest package** from [RKLLM_SDK](https://console.zbox.filez.com/l/RJJDmB), fetch code: rkllm
-2. You can download the **converted rkllm model**  from [rkllm_model_zoo](https://console.box.lenovo.com/l/l0tXb8), fetch code: rkllm
-
-# Examples
-
-1. Multimodal deployment demo:   [multimodal_model_demo](https://github.com/airockchip/rknn-llm/tree/main/examples/multimodal_model_demo)
-2. API usage demo:  [rkllm_api_demo](https://github.com/airockchip/rknn-llm/tree/main/examples/rkllm_api_demo)
-3. API server demo:  [rkllm_server_demo](https://github.com/airockchip/rknn-llm/tree/main/examples/rkllm_server_demo)
-
-# Note
-
-- The supported Python versions are:
-
-  - Python 3.9
-  - Python 3.10
-  - Python 3.11
-  - Python 3.12
-
-**Note: Before installing package in a Python 3.12 environment, please run the command:**
-
+```text
+examples/multimodal_model_demo/web/install/bin/qwen3_vl_worker
+examples/multimodal_model_demo/web/install/lib/
 ```
-export BUILD_CUDA_EXT=0
+
+`deploy/build-web/` 是旧的构建缓存，不是当前 Web Demo 的源码来源。
+
+### 3. 启动文字和图片 Web 服务
+
+```bash
+cd /home/cat/rknn-llm-main/examples/multimodal_model_demo/web
+./run-web.sh --port 8080
 ```
-- On some platforms, you may encounter an error indicating that **libomp.so** cannot be found. To resolve this, locate the library in the corresponding cross-compilation toolchain and place it in the board's lib directory, at the same level as librkllmrt.so.
-- RWKV model conversion only supports Python 3.12. Please use `requirements_rwkv7.txt` to set up the pip environment.
-- Latest version: [ <u>v1.3.0](https://github.com/airockchip/rknn-llm/releases/tag/release-v1.3.0)</u>
 
-# RKNN Toolkit2
+启动成功后，脚本会打印类似下面的局域网地址：
 
-If you want to deploy additional AI model, we have introduced a SDK called RKNN-Toolkit2. For details, please refer to:
+```text
+Vision Desk is ready
+Open from the same Wi-Fi: http://板端IP:8080
+```
 
-https://github.com/airockchip/rknn-toolkit2
+在与板端处于同一局域网的电脑浏览器中打开该地址。
 
-# CHANGELOG
+### 4. 检查服务状态
 
-## v1.3.0
+在另一个终端执行：
 
-- Added support for Qwen3.5, Gemma4, and SmolLM3 models.
-- Optimized the multimodal input interface and cache reuse strategy.
-- Added support for multiple EOS token IDs and introduced the ignore_eos_token parameter.
-- Optimized performance on 32-bit systems.
-- Added support for tokenizer and embedding callbacks.
-- Improved long-context decoding performance for certain models on the RK3576 platform.
-- Optimized the quantization method for embedding input data.
-- Fixed memory usage statistics issues on the RV1126B platform.
-- Fixed numerical overflow issues during inference for certain models on the RK3588 platform.
-- Improved  rkllm_server_demo compatibility with OpenAI API interfaces.
-- Added support for overriding max_new_tokens and sampling parameters in RKLLMInferParam
+```bash
+curl -sS http://127.0.0.1:8080/healthz | python3 -m json.tool
+```
 
-for older version, please refer [CHANGELOG](CHANGELOG.md)
+正常情况下应看到 `ok: true` 和 `model_loaded: true`。
+
+### 5. 使用命令行验证纯文本和图片问答
+
+纯文本请求：
+
+```bash
+curl -N -sS \
+  -F 'message=请只回复“服务正常”。' \
+  http://127.0.0.1:8080/api/chat
+```
+
+图片请求：
+
+```bash
+curl -N -sS \
+  -F 'message=请描述这张图片。' \
+  -F 'image=@/absolute/path/test.jpg;type=image/jpeg' \
+  http://127.0.0.1:8080/api/chat
+```
+
+接口以 SSE 流返回 `token` 和 `done` 事件。上一轮完成后，可以直接发送纯文字追问：
+
+```bash
+curl -N -sS \
+  -F 'message=请用一句话总结刚才的内容。' \
+  http://127.0.0.1:8080/api/chat
+```
+
+清空当前上下文：
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/api/reset
+```
+
+### 6. 可选启用耳机麦克风 ASR
+
+ASR 与 Qwen worker 使用独立进程和独立 `librknnrt.so`，避免运行库冲突。首次使用前，需要准备：
+
+```text
+ASR/.venv/bin/python
+ASR/rknn-runtime/librknnrt.so
+ASR/sherpa-onnx-rk3588-streaming-zipformer-small-bilingual-zh-en-2023-02-16/
+```
+
+ASR 模型目录至少包含：
+
+```text
+encoder.rknn
+decoder.rknn
+joiner.rknn
+tokens.txt
+```
+
+先查看实际麦克风设备：
+
+```bash
+arecord -l
+```
+
+然后启动，例如当前验证设备为 `plughw:3,0`：
+
+```bash
+cd /home/cat/rknn-llm-main/examples/multimodal_model_demo/web
+./run-web.sh \
+  --port 8080 \
+  --enable-asr \
+  --asr-device plughw:3,0
+```
+
+查看 ASR 状态：
+
+```bash
+curl -sS http://127.0.0.1:8080/api/asr/status | python3 -m json.tool
+```
+
+打开网页后，点击麦克风按钮，说完一句话并停顿，ASR 会经历 `partial -> final`，然后自动提交到现有聊天流程。
+
+ASR 的完整安装、模型下载、运行库隔离和设备排查见 [`doc/rk3588-qwen3-vl-web-reproduction.md`](doc/rk3588-qwen3-vl-web-reproduction.md)。
+
+### 7. 可选验证音乐控制
+
+确保 `mpv` 已安装，并将音频文件放入：
+
+```text
+/home/cat/rknn-llm-main/music/
+```
+
+当前服务会在每次播放时动态扫描该目录。可以在网页或语音输入中发送：
+
+```text
+播放起风了
+停止播放音乐
+```
+
+播放文件必须位于音乐目录内，路径穿越和不支持的音频格式会被拒绝。音乐文件属于本地媒体，默认被 `.gitignore` 忽略。
+
+### 8. 停止服务并确认清理
+
+在启动服务的终端按 `Ctrl+C`。启动脚本会清理 Web、ASR、C++ worker 和 Unix socket。
+
+```bash
+pgrep -af 'qwen3_vl_worker|server.py|asr_service.py|mpv' || true
+
+stat -c '%F %a %n' \
+  /home/cat/rknn-llm-main/examples/multimodal_model_demo/web/run/worker.sock \
+  2>/dev/null || true
+```
+
+正常情况下没有相关进程，`worker.sock` 不存在。
+
+## 详细文档
+
+- [RK3588 Qwen3-VL Web 完整复现手册](doc/rk3588-qwen3-vl-web-reproduction.md)
+- [RK3588 Sherpa-Onnx ASR 配置说明](doc/sherpa-onnx-rk3588-asr.md)
+- [Web Demo 模块说明](examples/multimodal_model_demo/web/README.md)
+- [上游 RKLLM SDK 文档和示例](https://github.com/airockchip/rknn-llm)
+
+## 提交前注意事项
+
+模型、运行库、虚拟环境、构建产物、压缩包和本地媒体已加入 `.gitignore`。提交前建议检查：
+
+```bash
+git status --short
+git status --short --ignored
+```
+
+不要为了提交模型而使用 `git add -f`，除非你明确确认 GitHub 仓库允许保存这些大文件并且已评估其许可证和仓库容量限制。
