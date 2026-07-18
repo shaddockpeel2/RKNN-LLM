@@ -4,15 +4,19 @@
 import argparse
 import cgi
 import json
+import math
 import mimetypes
 import os
 import queue
 import signal
+import shlex
 import socket
 import struct
+import subprocess
 import tempfile
 import threading
 import time
+import wave
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -174,15 +178,158 @@ class WorkerClient:
             raise WorkerProtocolError("推理服务返回了无效的重置结果")
 
 
+class TonePlayer:
+    """Play a short local acknowledgement without joining the ASR loop."""
+
+    def __init__(self, sound_path: str = "", player: str = "mpv") -> None:
+        candidate = Path(sound_path).expanduser().resolve() if sound_path else None
+        if candidate is not None and candidate.is_file():
+            self.path = str(candidate)
+            self.temporary = False
+        else:
+            self.path = self._create_tone()
+            self.temporary = True
+        self.player = player
+
+    @staticmethod
+    def _create_tone() -> str:
+        handle = tempfile.NamedTemporaryFile(prefix="vision-desk-wake-", suffix=".wav", delete=False)
+        path = handle.name
+        handle.close()
+        sample_rate = 16000
+        samples = []
+        for index in range(int(sample_rate * 0.12)):
+            envelope = min(1.0, index / 160.0, (sample_rate * 0.12 - index) / 320.0)
+            value = int(12000 * envelope * math.sin(2 * math.pi * 880 * index / sample_rate))
+            samples.append(struct.pack("<h", value))
+        with wave.open(path, "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(sample_rate)
+            output.writeframes(b"".join(samples))
+        return path
+
+    def play(self) -> None:
+        try:
+            command = shlex.split(self.player)
+            if not command:
+                print("[wake] 提示音播放器命令为空", file=sys.stderr, flush=True)
+                return
+            full_command = command + ["--no-video", "--really-quiet", self.path]
+            print("[wake] 播放提示音: %s" % " ".join(full_command), flush=True)
+            subprocess.Popen(
+                full_command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            print("[wake] 无法启动提示音播放器: %s" % exc, file=sys.stderr, flush=True)
+        except ValueError as exc:
+            print("[wake] 提示音播放器命令无效: %s" % exc, file=sys.stderr, flush=True)
+
+    def close(self) -> None:
+        if not self.temporary:
+            return
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+
+
 class AppState:
-    def __init__(self, worker: WorkerClient, music: MusicController, asr: ASRManager) -> None:
+    def __init__(
+        self,
+        worker: WorkerClient,
+        music: MusicController,
+        asr: ASRManager,
+        wake_sound: str,
+        wake_sound_player: str,
+    ) -> None:
         self.worker = worker
         self.music = music
         self.asr = asr
+        self.tone = TonePlayer(wake_sound, wake_sound_player)
+        print("[wake] 提示音文件: %s" % self.tone.path, flush=True)
         self.request_lock = threading.Lock()
         self.state_lock = threading.Lock()
         self.worker_ready = False
         self.last_error = ""
+
+    def publish_voice_event(self, event: str, **payload: object) -> None:
+        self.asr._publish({"event": event, **payload})
+
+    def run_voice_prompt(self, prompt: str) -> None:
+        if not self.request_lock.acquire(blocking=False):
+            self.publish_voice_event("voice_busy", message="模型正在回答，请稍后再说")
+            return
+
+        connections = []
+        try:
+            self.asr.pause()
+            connection = self.worker.start_chat("", prompt)
+            connections.append(connection)
+            tool_buffer = ToolCallBuffer()
+            worker_error = ""
+            pending_tool = None
+            remainder = ""
+            for event_id, body in self.worker.read_events(connection):
+                if event_id == EVENT_TOKEN:
+                    text = body.decode("utf-8", errors="replace")
+                    for chunk in tool_buffer.feed(text):
+                        self.publish_voice_event("voice_token", text=chunk)
+                elif event_id == EVENT_ERROR:
+                    worker_error = body.decode("utf-8", errors="replace") or "模型推理失败"
+                elif event_id == EVENT_DONE:
+                    break
+            pending_tool, remainder = tool_buffer.finish()
+            if pending_tool is None:
+                fallback_tool = self.music.voice_intent(prompt)
+                if fallback_tool is not None:
+                    print(
+                        "[voice] 使用明确音乐意图兜底: %s%s" % (
+                            fallback_tool,
+                            "（Qwen 返回错误）" if worker_error else "（Qwen 未返回工具调用）",
+                        ),
+                        flush=True,
+                    )
+                    result = self.music.execute(fallback_tool)
+                    print("[music] %s" % result, flush=True)
+                    self.publish_voice_event("voice_token", text=result.get("message", result.get("error", "")))
+                    worker_error = ""
+            if pending_tool is not None and not worker_error:
+                print("[voice] 执行 Qwen 工具调用: %s" % pending_tool, flush=True)
+                result = self.music.execute(pending_tool)
+                print("[music] %s" % result, flush=True)
+                tool_connection = self.worker.start_tool_result(tool_result_json(result))
+                connections.append(tool_connection)
+                tool_buffer = ToolCallBuffer()
+                for event_id, body in self.worker.read_events(tool_connection):
+                    if event_id == EVENT_TOKEN:
+                        text = body.decode("utf-8", errors="replace")
+                        for chunk in tool_buffer.feed(text):
+                            self.publish_voice_event("voice_token", text=chunk)
+                    elif event_id == EVENT_ERROR:
+                        worker_error = body.decode("utf-8", errors="replace") or "模型推理失败"
+                    elif event_id == EVENT_DONE:
+                        break
+                _, remainder = tool_buffer.finish()
+            if remainder:
+                self.publish_voice_event("voice_token", text=remainder)
+            if worker_error:
+                self.publish_voice_event("voice_error", message="模型推理失败，请稍后重试")
+            else:
+                self.publish_voice_event("voice_done", prompt=prompt)
+        except (OSError, WorkerUnavailable, WorkerProtocolError) as exc:
+            self.mark_failed(str(exc))
+            self.publish_voice_event("voice_error", message="推理服务当前不可用")
+        finally:
+            for connection in connections:
+                connection.close()
+            try:
+                self.asr.resume()
+            except ASRUnavailable:
+                pass
+            self.request_lock.release()
 
     def mark_ready(self) -> None:
         with self.state_lock:
@@ -215,6 +362,52 @@ class AppState:
             "error": last_error if not ready else "",
             "asr": self.asr.status(),
         }
+
+
+class VoiceCoordinator:
+    """Consume ASR events and submit completed voice commands server-side."""
+
+    def __init__(self, app_state: AppState) -> None:
+        self.app_state = app_state
+        self.events = app_state.asr.subscribe()
+        self.shutdown = threading.Event()
+        self.thread = threading.Thread(
+            target=self._run,
+            name="voice-coordinator",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def _run(self) -> None:
+        while not self.shutdown.is_set():
+            try:
+                payload = self.events.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            event = payload.get("event")
+            if event == "wake_detected":
+                self.app_state.tone.play()
+                self.app_state.publish_voice_event("wake_ack", message="已唤醒，请说指令")
+            elif event == "asr_final":
+                source = payload.get("source")
+                text = str(payload.get("text", "")).strip()
+                print("[voice] 收到 ASR 完成事件: source=%r text=%r" % (source, text), flush=True)
+                if source != "wake":
+                    continue
+                if text:
+                    threading.Thread(
+                        target=self.app_state.run_voice_prompt,
+                        args=(text,),
+                        name="voice-request",
+                        daemon=True,
+                    ).start()
+
+    def close(self) -> None:
+        self.shutdown.set()
+        self.app_state.asr.unsubscribe(self.events)
+        self.thread.join(timeout=1.0)
 
 
 def json_bytes(payload: Dict[str, object]) -> bytes:
@@ -434,9 +627,12 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         connection = None
         extra_connection = None
         sse_started = False
+        asr_paused = False
         try:
             form = self._parse_multipart()
             prompt, image_path = self._extract_request(form)
+            self.app_state.asr.pause()
+            asr_paused = True
             connection = self.app_state.worker.start_chat(image_path, prompt)
             self.app_state.mark_ready()
             self._send_sse_headers()
@@ -480,6 +676,11 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 try:
                     os.unlink(image_path)
                 except FileNotFoundError:
+                    pass
+            if asr_paused:
+                try:
+                    self.app_state.asr.resume()
+                except ASRUnavailable:
                     pass
             self.app_state.request_lock.release()
 
@@ -621,7 +822,22 @@ def parse_args():
     parser.add_argument("--asr-num-threads", type=int, default=1)
     parser.add_argument("--asr-rule1-silence", type=float, default=1.6)
     parser.add_argument("--asr-rule2-silence", type=float, default=0.9)
-    parser.add_argument("--asr-rule3-utterance", type=float, default=20.0)
+    parser.add_argument(
+        "--asr-rule3-utterance", type=float, default=20.0
+    )
+    parser.add_argument(
+        "--enable-wake-word",
+        action="store_true",
+        help="启用常驻唤醒词识别",
+    )
+    parser.add_argument("--wake-word", default="小玉米")
+    parser.add_argument("--wake-command-timeout", type=float, default=5.0)
+    parser.add_argument(
+        "--wake-sound",
+        default=str(Path(__file__).resolve().parents[3] / "examples/song/new-message-sound.mp3"),
+        help="唤醒成功提示音路径",
+    )
+    parser.add_argument("--wake-sound-player", default="mpv", help="提示音播放器命令")
     return parser.parse_args()
 
 
@@ -641,6 +857,9 @@ def main() -> None:
         rule1_silence=args.asr_rule1_silence,
         rule2_silence=args.asr_rule2_silence,
         rule3_utterance=args.asr_rule3_utterance,
+        wake_enabled=args.enable_wake_word,
+        wake_word=args.wake_word,
+        wake_timeout=args.wake_command_timeout,
         enabled=args.asr_enabled,
     )
     if args.asr_enabled:
@@ -653,7 +872,12 @@ def main() -> None:
         WorkerClient(args.worker_socket),
         MusicController(args.music_dir, args.music_player),
         asr,
+        args.wake_sound,
+        args.wake_sound_player,
     )
+    voice_coordinator = VoiceCoordinator(app_state)
+    if args.asr_enabled:
+        voice_coordinator.start()
 
     class Handler(WebRequestHandler):
         pass
@@ -686,7 +910,9 @@ def main() -> None:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         server.server_close()
+        voice_coordinator.close()
         app_state.music.close()
+        app_state.tone.close()
         app_state.asr.close()
 
 

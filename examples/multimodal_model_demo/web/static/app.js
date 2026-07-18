@@ -3,11 +3,14 @@ const state = {
   pendingImage: null,
   pendingPreviewUrl: null,
   busy: false,
+  voiceBusy: false,
+  voiceRequest: null,
   serviceReady: false,
   asr: {
     enabled: false,
     ready: false,
     listening: false,
+    mode: "disabled",
     text: "",
     error: "",
   },
@@ -57,6 +60,9 @@ function applyAsrStatus(data) {
   if (Object.prototype.hasOwnProperty.call(data, "listening")) {
     state.asr.listening = Boolean(data.listening);
   }
+  if (Object.prototype.hasOwnProperty.call(data, "mode")) {
+    state.asr.mode = data.mode;
+  }
   state.asr.error = data.error || state.asr.error;
   if (data.ready && !data.error) {
     state.asr.error = "";
@@ -66,10 +72,10 @@ function applyAsrStatus(data) {
 
 function updateVoiceUi() {
   const asr = state.asr;
-  const canStart = asr.enabled && asr.ready && !state.busy;
-  const canStop = asr.listening;
+  const canStart = asr.enabled && asr.ready && !state.busy && !state.voiceBusy;
+  const canStop = asr.mode === "manual_input" || asr.mode === "capture_command";
   elements.voiceButton.disabled = !canStart && !canStop;
-  elements.voiceButton.classList.toggle("listening", asr.listening);
+  elements.voiceButton.classList.toggle("listening", canStop);
 
   if (!asr.enabled) {
     elements.voiceButton.title = "语音输入未启用";
@@ -77,11 +83,25 @@ function updateVoiceUi() {
     elements.voiceTranscript.hidden = true;
     return;
   }
-  if (asr.listening) {
+  if (canStop) {
     elements.voiceButton.title = "停止语音输入";
     elements.voiceButton.setAttribute("aria-label", "停止语音输入");
     elements.voiceTranscript.hidden = false;
-    elements.voiceTranscriptLabel.textContent = "正在听";
+    elements.voiceTranscriptLabel.textContent = asr.mode === "capture_command" ? "正在听指令" : "正在听";
+    return;
+  }
+  if (state.voiceBusy) {
+    elements.voiceButton.title = "语音指令处理中";
+    elements.voiceButton.setAttribute("aria-label", elements.voiceButton.title);
+    elements.voiceTranscript.hidden = false;
+    elements.voiceTranscriptLabel.textContent = "已识别，自动发送中";
+    return;
+  }
+  if (asr.mode === "wait_wake") {
+    elements.voiceButton.title = "跳过唤醒词，直接语音输入";
+    elements.voiceButton.setAttribute("aria-label", elements.voiceButton.title);
+    elements.voiceTranscript.hidden = !asr.text && !asr.error;
+    elements.voiceTranscriptLabel.textContent = "等待唤醒词";
     return;
   }
   elements.voiceButton.title = asr.ready ? "开始语音输入" : "语音模型加载中";
@@ -111,7 +131,7 @@ function typingMarkup() {
 
 function createMessage(message) {
   const row = document.createElement("article");
-  row.className = `message-row ${message.role}`;
+  row.className = `message-row ${message.role}${message.voice ? " voice-message" : ""}`;
 
   const avatar = document.createElement("div");
   avatar.className = `message-avatar ${message.role === "user" ? "user-avatar" : ""}`;
@@ -143,7 +163,9 @@ function createMessage(message) {
 
   const time = document.createElement("span");
   time.className = "message-time";
-  time.textContent = message.role === "user" ? "刚刚" : "本地模型";
+  time.textContent = message.voice
+    ? (message.pending ? "语音指令处理中" : "语音指令")
+    : (message.role === "user" ? "刚刚" : "本地模型");
   content.append(time);
 
   if (message.role === "user") {
@@ -152,7 +174,7 @@ function createMessage(message) {
     row.append(avatar, content);
   }
 
-  return { row, text };
+  return { row, text, time };
 }
 
 function renderMessages() {
@@ -290,6 +312,52 @@ async function consumeSse(response, onEvent) {
   }
 }
 
+function startVoiceRequest(text) {
+  const userMessage = { role: "user", text, pending: false, voice: true };
+  const assistantMessage = { role: "assistant", text: "", pending: true, voice: true };
+  state.messages.push(userMessage, assistantMessage);
+  state.voiceRequest = { userMessage, assistantMessage };
+  state.voiceBusy = true;
+  elements.send.disabled = true;
+  renderMessages();
+  setStatus("busy", "正在处理语音指令");
+  updateVoiceUi();
+}
+
+function handleVoiceToken(text) {
+  if (!state.voiceRequest) {
+    return;
+  }
+  const { assistantMessage } = state.voiceRequest;
+  assistantMessage.pending = false;
+  assistantMessage.text += text || "";
+  if (assistantMessage.dom) {
+    assistantMessage.dom.text.textContent = assistantMessage.text;
+  }
+  elements.conversation.scrollTop = elements.conversation.scrollHeight;
+}
+
+function finishVoiceRequest(message = "") {
+  if (state.voiceRequest) {
+    const { assistantMessage } = state.voiceRequest;
+    assistantMessage.pending = false;
+    if (message && !assistantMessage.text) {
+      assistantMessage.text = message;
+    }
+    if (assistantMessage.dom) {
+      assistantMessage.dom.text.textContent = assistantMessage.text;
+      assistantMessage.dom.time.textContent = "语音指令";
+    }
+  }
+  state.voiceBusy = false;
+  state.voiceRequest = null;
+  elements.send.disabled = state.busy;
+  updateVoiceUi();
+  if (!state.busy) {
+    setStatus("ready", "模型在线");
+  }
+}
+
 function handleAsrEvent(eventName, data) {
   if (eventName === "asr_status") {
     applyAsrStatus(data);
@@ -312,26 +380,42 @@ function handleAsrEvent(eventName, data) {
   if (eventName === "asr_final") {
     const text = (data.text || "").trim();
     state.asr.text = text;
-    state.asr.listening = false;
     elements.voiceTranscriptText.textContent = text;
+    elements.voiceTranscript.hidden = !text;
+    if (data.source === "manual" && text) {
+      elements.input.value = text;
+      resizeInput();
+      elements.input.focus();
+    } else if (data.source === "wake" && text) {
+      startVoiceRequest(text);
+    }
     updateVoiceUi();
-    if (!text) {
-      return;
-    }
-    if (state.busy) {
-      state.asr.error = "模型正在回答，请稍后再说";
-      updateVoiceUi();
-      return;
-    }
-    elements.input.value = text;
-    resizeInput();
-    void sendMessage({ preventDefault() {} });
+    return;
+  }
+  if (eventName === "voice_token") {
+    handleVoiceToken(data.text || "");
+    return;
+  }
+  if (eventName === "voice_busy") {
+    state.asr.error = data.message || "模型正在回答，请稍后再说";
+    finishVoiceRequest(state.asr.error);
+    updateVoiceUi();
+    return;
+  }
+  if (eventName === "voice_error") {
+    state.asr.error = data.message || "语音请求失败";
+    finishVoiceRequest(state.asr.error);
+    updateVoiceUi();
+    return;
+  }
+  if (eventName === "voice_done") {
+    finishVoiceRequest();
   }
 }
 
 function connectAsrStream() {
   const source = new EventSource("/api/asr/stream");
-  for (const eventName of ["asr_status", "asr_partial", "asr_final", "asr_error"]) {
+  for (const eventName of ["asr_status", "asr_partial", "asr_final", "asr_error", "wake_ack", "voice_token", "voice_busy", "voice_error", "voice_done"]) {
     source.addEventListener(eventName, (event) => {
       try {
         handleAsrEvent(eventName, JSON.parse(event.data));
@@ -349,7 +433,8 @@ function connectAsrStream() {
 }
 
 async function toggleVoiceInput() {
-  if (state.asr.listening) {
+  const canStop = state.asr.mode === "manual_input" || state.asr.mode === "capture_command";
+  if (canStop) {
     try {
       await fetch("/api/asr/stop", { method: "POST" });
     } catch (error) {
@@ -382,7 +467,7 @@ function addErrorMessage(message) {
 
 async function sendMessage(event) {
   event.preventDefault();
-  if (state.busy) {
+  if (state.busy || state.voiceBusy) {
     return;
   }
 
@@ -504,10 +589,10 @@ function chooseImage(event) {
 }
 
 async function startNewChat() {
-  if (state.busy) {
+  if (state.busy || state.voiceBusy) {
     return;
   }
-  if (state.asr.listening) {
+  if (state.asr.mode === "manual_input" || state.asr.mode === "capture_command") {
     await fetch("/api/asr/stop", { method: "POST" }).catch(() => {});
   }
   clearVoiceTranscript();

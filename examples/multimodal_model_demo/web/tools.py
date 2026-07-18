@@ -213,6 +213,20 @@ class MusicController:
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             return {"ok": False, "error": "音乐控制失败：%s" % exc}
 
+    @classmethod
+    def voice_intent(cls, prompt: str) -> Optional[ToolCall]:
+        """Map unambiguous Chinese voice commands when the model emits no tool call."""
+        text = re.sub(r"[，。！？、,.!?；;：:]", "", prompt).strip()
+        if re.fullmatch(r"(?:停止|关闭)(?:音乐|播放)?", text):
+            return ToolCall(name="stop_music", arguments={})
+
+        match = re.fullmatch(r"(?:来首|播放|放一首|放)(.+?)(?:音乐|歌曲)?", text)
+        if match:
+            name = match.group(1).strip()
+            if name:
+                return ToolCall(name="play_music", arguments={"name": name})
+        return None
+
     def _tracks(self) -> List[Path]:
         if not self.music_dir.is_dir():
             raise MusicControlError("音乐目录不存在")

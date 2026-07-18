@@ -386,6 +386,14 @@ h1 {
   font-size: 10px;
 }
 
+.message-row.voice-message .message-time {
+  color: var(--accent);
+}
+
+.message-row.voice-message .message-time::before {
+  content: "◌ ";
+}
+
 .typing-dots {
   display: inline-flex;
   gap: 4px;

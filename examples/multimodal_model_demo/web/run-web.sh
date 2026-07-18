@@ -24,6 +24,11 @@ ASR_NUM_THREADS=${ASR_NUM_THREADS:-1}
 ASR_RULE1_SILENCE=${ASR_RULE1_SILENCE:-1.6}
 ASR_RULE2_SILENCE=${ASR_RULE2_SILENCE:-0.9}
 ASR_RULE3_UTTERANCE=${ASR_RULE3_UTTERANCE:-20}
+WAKE_ENABLED=${WAKE_ENABLED:-0}
+WAKE_WORD=${WAKE_WORD:-小玉米}
+WAKE_COMMAND_TIMEOUT=${WAKE_COMMAND_TIMEOUT:-5}
+WAKE_SOUND=${WAKE_SOUND:-"${SCRIPT_DIR}/../../../examples/song/new-message-sound.mp3"}
+WAKE_SOUND_PLAYER=${WAKE_SOUND_PLAYER:-mpv}
 
 usage() {
     cat <<'EOF'
@@ -49,6 +54,11 @@ Options:
   --asr-rule1-silence S  Endpoint trailing silence rule 1 (default: 1.6)
   --asr-rule2-silence S  Endpoint trailing silence rule 2 (default: 0.9)
   --asr-rule3-utterance S Endpoint maximum utterance length (default: 20)
+  --enable-wake-word      Enable always-on wake word recognition
+  --wake-word TEXT        Wake word (default: 小玉米)
+  --wake-command-timeout S Seconds to wait for a command (default: 5)
+  --wake-sound PATH       Wake acknowledgement sound (default: examples/song/new-message-sound.mp3)
+  --wake-sound-player CMD Sound player command (default: mpv)
   --worker PATH         Worker executable path
   --help                Show this help
 EOF
@@ -132,6 +142,26 @@ while [[ $# -gt 0 ]]; do
             ASR_RULE3_UTTERANCE=$2
             shift 2
             ;;
+        --enable-wake-word)
+            WAKE_ENABLED=1
+            shift
+            ;;
+        --wake-word)
+            WAKE_WORD=$2
+            shift 2
+            ;;
+        --wake-command-timeout)
+            WAKE_COMMAND_TIMEOUT=$2
+            shift 2
+            ;;
+        --wake-sound)
+            WAKE_SOUND=$2
+            shift 2
+            ;;
+        --wake-sound-player)
+            WAKE_SOUND_PLAYER=$2
+            shift 2
+            ;;
         --worker)
             WORKER=$2
             shift 2
@@ -187,19 +217,23 @@ wait_for_exit() {
         sleep 0.2
     done
     if kill -0 "$pid" 2>/dev/null; then
-        kill -KILL "$pid" 2>/dev/null || true
+        kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
     fi
     wait "$pid" 2>/dev/null || true
 }
 
+stop_process_group() {
+    local pid="$1"
+    if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
+        return
+    fi
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+}
+
 cleanup() {
     trap - EXIT INT TERM
-    if [[ -n "$web_pid" ]] && kill -0 "$web_pid" 2>/dev/null; then
-        kill -TERM "$web_pid" 2>/dev/null || true
-    fi
-    if [[ -n "$worker_pid" ]] && kill -0 "$worker_pid" 2>/dev/null; then
-        kill -TERM "$worker_pid" 2>/dev/null || true
-    fi
+    stop_process_group "$web_pid"
+    stop_process_group "$worker_pid"
     wait_for_exit "$web_pid"
     wait_for_exit "$worker_pid"
     rm -f "$WORKER_SOCKET"
@@ -214,7 +248,7 @@ trap cleanup EXIT
 trap handle_signal INT TERM
 
 printf 'Starting Qwen3-VL worker...\n'
-"$WORKER" \
+setsid --wait "$WORKER" \
     "$VISION_MODEL" \
     "$LLM_MODEL" \
     "$WORKER_SOCKET" \
@@ -262,8 +296,17 @@ if [[ "$ASR_ENABLED" == 1 ]]; then
         --asr-rule2-silence "$ASR_RULE2_SILENCE"
         --asr-rule3-utterance "$ASR_RULE3_UTTERANCE"
     )
+    if [[ "$WAKE_ENABLED" == 1 ]]; then
+        web_args+=(
+            --enable-wake-word
+            --wake-word "$WAKE_WORD"
+            --wake-command-timeout "$WAKE_COMMAND_TIMEOUT"
+            --wake-sound "$WAKE_SOUND"
+            --wake-sound-player "$WAKE_SOUND_PLAYER"
+        )
+    fi
 fi
-python3 "$SCRIPT_DIR/server.py" "${web_args[@]}" &
+setsid --wait python3 "$SCRIPT_DIR/server.py" "${web_args[@]}" &
 web_pid=$!
 
 board_ip=$(hostname -I 2>/dev/null || true)

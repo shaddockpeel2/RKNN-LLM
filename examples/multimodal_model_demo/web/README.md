@@ -24,7 +24,7 @@ web/
 
 音乐控制不是写死歌曲列表：Python 每次执行 `play_music` 时动态扫描音乐目录，根据模型提取的歌曲名称匹配当前文件。后续把新的音频文件放进该目录即可，不需要修改代码。
 
-语音输入使用独立的 `ASR/.venv` Python 进程运行 Sherpa-Onnx + RKNN。ASR 使用自己的 `ASR/rknn-runtime/librknnrt.so`，不会和 Qwen3-VL worker 的运行库混用；浏览器只接收实时识别文本，句末最终文本会自动作为 `/api/chat` 的普通消息提交。
+语音输入使用独立的 `ASR/.venv` Python 进程运行 Sherpa-Onnx + RKNN。ASR 使用自己的 `ASR/rknn-runtime/librknnrt.so`，不会和 Qwen3-VL worker 的运行库混用；ASR 子进程是唯一的 ALSA 麦克风采集者。启用唤醒词时它常驻识别“小玉米”，网页按钮只发送模式切换命令，并在手动识别完成后把文本回填到聊天输入框。
 
 ## 构建 worker
 
@@ -81,6 +81,10 @@ web/install/lib/librkllmrt.so
 ```bash
 ./run-web.sh \
   --enable-asr \
+  --enable-wake-word \
+  --wake-word "小玉米" \
+  --wake-command-timeout 5 \
+  --wake-sound /home/cat/rknn-llm-main/examples/song/new-message-sound.mp3 \
   --asr-device plughw:3,0
 ```
 
@@ -102,8 +106,9 @@ USB 耳机重新插拔后，声卡编号可能变化。先执行 `arecord -l`，
 2. 启动常驻 worker；
 3. 等待 Unix socket 就绪；
 4. 如果传入 `--enable-asr`，启动独立 ASR Python 进程并加载 RKNN 语音模型；
-5. 启动 Python Web 网关；
-6. 打印局域网访问地址。
+5. 如果同时传入 `--enable-wake-word`，ASR 进入常驻 `WAIT_WAKE` 模式；
+6. 启动 Python Web 网关；
+7. 打印局域网访问地址。
 
 在同一个 Wi-Fi 的电脑浏览器打开：
 
@@ -127,7 +132,7 @@ ifconfig
 - `POST /api/chat`：使用 `multipart/form-data`，字段为 `message` 和可选的 `image`；返回 `text/event-stream`。
 - `POST /api/reset`：清理当前 RKLLM 上下文。网页刷新或点击“新建对话”时调用。
 - `GET /api/asr/status`：查看 ASR 是否启用、模型是否就绪和当前麦克风设备。
-- `GET /api/asr/stream`：通过 SSE 推送 `asr_status`、`asr_partial`、`asr_final`、`asr_error`。
+- `GET /api/asr/stream`：通过 SSE 推送 `asr_status`、`asr_partial`、`asr_final`、`wake_ack`、`voice_token`、`voice_done`、`voice_error`。
 - `POST /api/asr/start` / `POST /api/asr/stop`：开始或停止耳机麦克风监听。
 
 当模型判断用户是在控制音乐时，链路如下：
@@ -140,16 +145,20 @@ ifconfig
          → 模型生成自然语言确认或说明失败
 ```
 
-语音输入链路如下，ASR 不参与意图判断：
+语音输入链路如下，ASR 不参与意图判断；唤醒词和网页按钮共用同一个 ASR 状态机：
 
 ```text
 Type-C 耳机麦克风
-  → 独立 Sherpa-Onnx/RKNN 进程
-  → asr_partial 实时预览
-  → endpoint 检测一句话结束
-  → asr_final 自动提交 /api/chat
-  → Qwen3-VL 继续处理普通文本、图片或音乐工具
+  → 独立 Sherpa-Onnx/RKNN 进程（唯一 ALSA 采集者）
+  → WAIT_WAKE：严格匹配“小玉米”
+  → CAPTURE_COMMAND：网页显示“正在听指令”，实时展示 asr_partial
+  → asr_final → 网页自动加入用户消息并由 Python 服务端直接提交 Qwen
+  → voice_token / voice_done → 网页实时展示模型回复
+  → 音乐操作或普通文本处理完成
+  → 自动回到 WAIT_WAKE
 ```
+
+Qwen 正在使用 NPU 生成时，ASR 暂停；音乐播放器独立运行，音乐播放期间可以再次唤醒并执行停止或换歌操作。
 
 后端只执行 `play_music` 和 `stop_music` 两个白名单工具。模型提供的内容永远不会拼接为 Shell 命令；路径穿越、目录外文件和不支持的扩展名都会被拒绝。
 
@@ -163,7 +172,7 @@ event: done
 data: {}
 ```
 
-第一版是单用户串行模型；语音输入使用点击开始、endpoint 结束、自动提交的模式，不提供唤醒词、登录、历史持久化、多人并发、取消生成、多图和 OCR 功能。上传的临时图片在本轮请求结束后删除。
+第一版是单用户串行模型；语音输入支持常驻唤醒词或网页手动输入，不提供专用唤醒模型、登录、历史持久化、多人并发、取消生成、多图和 OCR 功能。上传的临时图片在本轮请求结束后删除。
 
 ## 常见问题
 

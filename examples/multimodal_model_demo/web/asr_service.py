@@ -15,6 +15,18 @@ from typing import Dict, Optional, Set
 
 SAMPLE_RATE = 16000
 CHUNK_SAMPLES = 1600
+DEFAULT_WAKE_WORD = "小玉米"
+DEFAULT_WAKE_TIMEOUT = 5.0
+
+
+class VoiceMode:
+    """Modes are serialized by the ASR worker's audio loop."""
+
+    DISABLED = "disabled"
+    WAIT_WAKE = "wait_wake"
+    CAPTURE_COMMAND = "capture_command"
+    MANUAL_INPUT = "manual_input"
+    PAUSED_BY_MODEL = "paused_by_model"
 
 
 class ASRUnavailable(RuntimeError):
@@ -48,6 +60,9 @@ class ASRManager:
         rule1_silence: float = 1.6,
         rule2_silence: float = 0.9,
         rule3_utterance: float = 20.0,
+        wake_enabled: bool = False,
+        wake_word: str = DEFAULT_WAKE_WORD,
+        wake_timeout: float = DEFAULT_WAKE_TIMEOUT,
         enabled: bool = False,
     ) -> None:
         self.asr_python = str(Path(asr_python).expanduser().absolute())
@@ -59,6 +74,9 @@ class ASRManager:
         self.rule1_silence = rule1_silence
         self.rule2_silence = rule2_silence
         self.rule3_utterance = rule3_utterance
+        self.wake_enabled = wake_enabled
+        self.wake_word = wake_word.strip() or DEFAULT_WAKE_WORD
+        self.wake_timeout = max(0.5, wake_timeout)
         self.enabled = enabled
 
         self._process: Optional[subprocess.Popen] = None
@@ -66,6 +84,7 @@ class ASRManager:
         self._ready = threading.Event()
         self._closing = False
         self._listening = False
+        self._mode = VoiceMode.DISABLED
         self._last_error = ""
         self._subscribers: Set[queue.Queue] = set()
 
@@ -78,6 +97,9 @@ class ASRManager:
                 "enabled": self.enabled,
                 "ready": self.enabled and self._ready.is_set() and process_alive,
                 "listening": self._listening,
+                "mode": self._mode,
+                "wake_enabled": self.wake_enabled,
+                "wake_word": self.wake_word,
                 "device": self.device,
                 "error": self._last_error,
             }
@@ -124,7 +146,7 @@ class ASRManager:
         return environment
 
     def _command(self) -> list:
-        return [
+        command = [
             self.asr_python,
             "-u",
             self.service_script,
@@ -140,7 +162,14 @@ class ASRManager:
             str(self.rule2_silence),
             "--rule3-min-utterance-length",
             str(self.rule3_utterance),
+            "--wake-word",
+            self.wake_word,
+            "--wake-timeout",
+            str(self.wake_timeout),
         ]
+        if self.wake_enabled:
+            command.append("--wake-enabled")
+        return command
 
     def start_process(self, timeout: float = 15.0) -> None:
         if not self.enabled:
@@ -263,6 +292,7 @@ class ASRManager:
                 if self._process is not process:
                     return
                 self._listening = bool(payload.get("listening", False))
+                self._mode = str(payload.get("mode", self._mode))
                 if payload.get("ready"):
                     self._ready.set()
                 if payload.get("error"):
@@ -292,14 +322,22 @@ class ASRManager:
         self.start_process()
         with self._process_lock:
             self._last_error = ""
-        self._send_command("start")
-        return {"ok": True, "listening": True}
+        self._send_command("enter_manual_input")
+        return {"ok": True, "listening": True, "mode": VoiceMode.MANUAL_INPUT}
 
     def stop(self) -> Dict[str, object]:
         if not self.enabled:
             raise ASRUnavailable("语音输入未启用")
-        self._send_command("stop")
-        return {"ok": True, "listening": False}
+        self._send_command("cancel_input")
+        return {"ok": True, "listening": False, "mode": VoiceMode.WAIT_WAKE if self.wake_enabled else VoiceMode.DISABLED}
+
+    def pause(self) -> None:
+        if self.enabled:
+            self._send_command("pause")
+
+    def resume(self) -> None:
+        if self.enabled:
+            self._send_command("resume")
 
     def _terminate_process(self, reason: str) -> None:
         with self._process_lock:
@@ -338,16 +376,18 @@ class ASRManager:
 
 
 class ASRWorker:
-    """Run one-utterance endpointed recognition inside the child process."""
+    """Own the microphone and serialize all recognition mode changes."""
 
     def __init__(self, args) -> None:
         self.args = args
         self.commands: "queue.Queue[str]" = queue.Queue()
         self.shutdown = threading.Event()
-        self.listening = False
+        self.mode = VoiceMode.DISABLED
         self.audio = None
         self.stream = None
+        self.sample_rate = SAMPLE_RATE
         self.last_text = ""
+        self.command_deadline = 0.0
 
     def _read_commands(self) -> None:
         try:
@@ -358,67 +398,125 @@ class ASRWorker:
         finally:
             self.commands.put("shutdown")
 
+    def _listening(self) -> bool:
+        return self.mode in {
+            VoiceMode.WAIT_WAKE,
+            VoiceMode.CAPTURE_COMMAND,
+            VoiceMode.MANUAL_INPUT,
+        }
+
     def _emit_status(self, message: str = "", error: str = "") -> None:
         _write_event(
             "asr_status",
             ready=True,
-            listening=self.listening,
+            listening=self._listening(),
+            mode=self.mode,
+            wake_enabled=self.args.wake_enabled,
+            wake_word=self.args.wake_word,
             device=self.args.device,
             message=message,
             error=error,
         )
 
-    def _release_audio(self) -> None:
-        self.listening = False
-        self.stream = None
-        self.audio = None
-        self.last_text = ""
+    @staticmethod
+    def _normalize(text: str) -> str:
+        return "".join(
+            character for character in text.strip()
+            if character not in "，。！？；：、,.!?;: \\t\\r\\n"
+        )
 
-    def _start_listening(self, recognizer) -> None:
-        if self.listening:
-            return
+    def _set_mode(self, mode: str, message: str = "") -> None:
+        self.mode = mode
+        self.last_text = ""
+        self.command_deadline = (
+            time.monotonic() + self.args.wake_timeout
+            if mode == VoiceMode.CAPTURE_COMMAND
+            else 0.0
+        )
+        if self.stream is not None:
+            self.stream = self.recognizer.create_stream()
+        self._emit_status(message)
+
+    def _touch_command_deadline(self) -> None:
+        """Keep the five-second window alive while a command is being spoken."""
+        if self.mode == VoiceMode.CAPTURE_COMMAND:
+            self.command_deadline = time.monotonic() + self.args.wake_timeout
+
+    def _open_audio(self) -> bool:
         try:
             import sherpa_onnx
 
             self.audio = sherpa_onnx.Alsa(self.args.device)
-            sample_rate = int(self.audio.actual_sample_rate or SAMPLE_RATE)
-            self.stream = recognizer.create_stream()
-            self.listening = True
-            self.last_text = ""
-            self._emit_status("正在监听耳机麦克风")
-            self.sample_rate = sample_rate
+            self.sample_rate = int(self.audio.actual_sample_rate or SAMPLE_RATE)
+            return True
         except Exception as exc:
-            self._release_audio()
             _write_event("asr_error", message="无法打开麦克风设备")
             self._emit_status("麦克风不可用", "无法打开麦克风设备")
             print("ASR microphone error: %s" % exc, file=sys.stderr, flush=True)
+            return False
 
-    def _stop_listening(self, message: str = "已停止监听") -> None:
-        if self.listening:
-            self._release_audio()
-            self._emit_status(message)
-
-    def _handle_commands(self, recognizer) -> None:
+    def _handle_commands(self) -> None:
         while True:
             try:
                 command = self.commands.get_nowait()
             except queue.Empty:
                 return
-            if command == "start":
-                self._start_listening(recognizer)
-            elif command == "stop":
-                self._stop_listening()
+            if command == "enter_manual_input":
+                if self.mode not in {VoiceMode.PAUSED_BY_MODEL, VoiceMode.CAPTURE_COMMAND}:
+                    self._set_mode(VoiceMode.MANUAL_INPUT, "正在监听耳机麦克风")
+            elif command == "cancel_input":
+                self._set_mode(
+                    VoiceMode.WAIT_WAKE if self.args.wake_enabled else VoiceMode.DISABLED,
+                    "已停止监听",
+                )
+            elif command == "pause":
+                self._set_mode(VoiceMode.PAUSED_BY_MODEL, "模型推理中，暂时暂停语音识别")
+            elif command == "resume":
+                self._set_mode(
+                    VoiceMode.WAIT_WAKE if self.args.wake_enabled else VoiceMode.DISABLED,
+                    "语音识别已恢复",
+                )
             elif command == "shutdown":
-                self._stop_listening("ASR 服务已关闭")
+                self.mode = VoiceMode.DISABLED
                 self.shutdown.set()
                 return
+
+    def _handle_endpoint(self, text: str) -> None:
+        normalized = self._normalize(text)
+        target = self._normalize(self.args.wake_word)
+        print(
+            "[asr] endpoint mode=%s text=%r normalized=%r target=%r" %
+            (self.mode, text, normalized, target),
+            file=sys.stderr,
+            flush=True,
+        )
+        if self.mode == VoiceMode.WAIT_WAKE:
+            if normalized == target:
+                self._set_mode(VoiceMode.CAPTURE_COMMAND, "已唤醒，请说指令")
+                print("[asr] wake detected: %r" % text, file=sys.stderr, flush=True)
+                _write_event("wake_detected", text=text, wake_word=self.args.wake_word)
+            else:
+                self.stream = self.recognizer.create_stream()
+            return
+
+        if self.mode in {VoiceMode.CAPTURE_COMMAND, VoiceMode.MANUAL_INPUT}:
+            if not normalized:
+                self.stream = self.recognizer.create_stream()
+                self.last_text = ""
+                return
+            source = "wake" if self.mode == VoiceMode.CAPTURE_COMMAND else "manual"
+            self._set_mode(
+                VoiceMode.WAIT_WAKE if self.args.wake_enabled else VoiceMode.DISABLED,
+                "一句话识别完成",
+            )
+            _write_event("asr_final", text=text, source=source)
 
     def run(self) -> int:
         try:
             import sherpa_onnx
 
             model_dir = Path(self.args.model_dir)
-            recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
+            self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
                 tokens=str(model_dir / "tokens.txt"),
                 encoder=str(model_dir / "encoder.rknn"),
                 decoder=str(model_dir / "decoder.rknn"),
@@ -438,21 +536,31 @@ class ASRWorker:
             print("ASR model error: %s" % exc, file=sys.stderr, flush=True)
             return 1
 
+        if not self._open_audio():
+            return 1
+        self.stream = self.recognizer.create_stream()
+        self.mode = VoiceMode.WAIT_WAKE if self.args.wake_enabled else VoiceMode.DISABLED
         threading.Thread(target=self._read_commands, name="asr-commands", daemon=True).start()
-        _write_event(
-            "asr_status",
-            ready=True,
-            listening=False,
-            device=self.args.device,
-            message="语音识别已就绪",
-        )
+        self._emit_status("语音识别已就绪")
 
         while not self.shutdown.is_set():
-            self._handle_commands(recognizer)
+            self._handle_commands()
             if self.shutdown.is_set():
                 break
-            if not self.listening or self.audio is None or self.stream is None:
+            if self.mode == VoiceMode.PAUSED_BY_MODEL:
                 time.sleep(0.05)
+                continue
+            if self.mode == VoiceMode.DISABLED:
+                time.sleep(0.05)
+                continue
+            if self.mode == VoiceMode.CAPTURE_COMMAND and time.monotonic() >= self.command_deadline:
+                if self.last_text:
+                    self._touch_command_deadline()
+                    continue
+                self._set_mode(
+                    VoiceMode.WAIT_WAKE if self.args.wake_enabled else VoiceMode.DISABLED,
+                    "等待指令超时",
+                )
                 continue
 
             try:
@@ -460,28 +568,23 @@ class ASRWorker:
                 if not samples:
                     continue
                 self.stream.accept_waveform(self.sample_rate, samples)
-                while recognizer.is_ready(self.stream):
-                    recognizer.decode_stream(self.stream)
-
-                text = recognizer.get_result(self.stream).strip()
-                if text and text != self.last_text:
+                while self.recognizer.is_ready(self.stream):
+                    self.recognizer.decode_stream(self.stream)
+                text = self.recognizer.get_result(self.stream).strip()
+                if text and self.mode in {VoiceMode.WAIT_WAKE, VoiceMode.CAPTURE_COMMAND, VoiceMode.MANUAL_INPUT} and text != self.last_text:
                     self.last_text = text
+                    if self.mode == VoiceMode.CAPTURE_COMMAND:
+                        self._touch_command_deadline()
                     _write_event("asr_partial", text=text)
-
-                if recognizer.is_endpoint(self.stream):
-                    final_text = recognizer.get_result(self.stream).strip()
-                    recognizer.reset(self.stream)
-                    self._release_audio()
-                    if final_text:
-                        _write_event("asr_final", text=final_text)
-                    self._emit_status("一句话识别完成")
+                if self.recognizer.is_endpoint(self.stream):
+                    self._handle_endpoint(self.recognizer.get_result(self.stream).strip())
             except Exception as exc:
-                self._release_audio()
+                self.mode = VoiceMode.WAIT_WAKE if self.args.wake_enabled else VoiceMode.DISABLED
+                self.stream = self.recognizer.create_stream()
                 _write_event("asr_error", message="语音识别过程中发生错误")
                 self._emit_status("语音识别已停止", "语音识别过程中发生错误")
                 print("ASR recognition error: %s" % exc, file=sys.stderr, flush=True)
 
-        self._release_audio()
         return 0
 
 
@@ -493,6 +596,9 @@ def parse_args():
     parser.add_argument("--rule1-min-trailing-silence", type=float, default=1.6)
     parser.add_argument("--rule2-min-trailing-silence", type=float, default=0.9)
     parser.add_argument("--rule3-min-utterance-length", type=float, default=20.0)
+    parser.add_argument("--wake-enabled", action="store_true")
+    parser.add_argument("--wake-word", default=DEFAULT_WAKE_WORD)
+    parser.add_argument("--wake-timeout", type=float, default=DEFAULT_WAKE_TIMEOUT)
     return parser.parse_args()
 
 

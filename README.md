@@ -50,7 +50,10 @@ doc/
 - 每轮最多上传一张图片。
 - 页面会话只保存在内存中，不提供数据库和登录。
 - 支持图片首问、纯文字追问、替换新图片和流式回答。
-- ASR 由网页按钮控制，不使用浏览器 `MediaRecorder`，不包含唤醒词。
+- `--enable-asr` 只启用 Type-C/耳机麦克风的手动语音输入。
+- 额外传入 `--enable-wake-word` 后，ASR 进程会常驻监听唤醒词 `小玉米`。
+- 唤醒后的指令等待 5 秒；识别完成后会话结束，音乐播放状态不受影响。
+- 网页麦克风按钮会跳过唤醒词，识别结束后把文本回填到聊天输入框；确认内容后点击发送按钮提交。唤醒词产生的指令则由服务端自动提交，避免依赖浏览器保持打开。
 - 音乐工具仅允许 `play_music` 和 `stop_music`，不会执行模型生成的 Shell 命令。
 - 暂不包含 OCR、多人并发、历史持久化和取消生成。
 
@@ -202,6 +205,10 @@ cd /home/cat/rknn-llm-main/examples/multimodal_model_demo/web
 ./run-web.sh \
   --port 8080 \
   --enable-asr \
+  --enable-wake-word \
+  --wake-word "小玉米" \
+  --wake-command-timeout 5 \
+  --wake-sound "/home/cat/rknn-llm-main/examples/song/new-message-sound.mp3" \
   --asr-device plughw:3,0
 ```
 
@@ -211,7 +218,7 @@ cd /home/cat/rknn-llm-main/examples/multimodal_model_demo/web
 curl -sS http://127.0.0.1:8080/api/asr/status | python3 -m json.tool
 ```
 
-打开网页后，点击麦克风按钮，说完一句话并停顿，ASR 会经历 `partial -> final`，然后自动提交到现有聊天流程。
+打开网页后，点击麦克风按钮可以跳过唤醒词直接录入一句指令。启用 `--enable-wake-word` 后，ASR 会在服务端常驻等待“小玉米”；网页关闭时，唤醒后的音乐指令仍会由服务端执行。Qwen 正在使用 NPU 生成时，ASR 暂停，生成结束后自动恢复。
 
 ASR 的完整安装、模型下载、运行库隔离和设备排查见 [`doc/rk3588-qwen3-vl-web-reproduction.md`](doc/rk3588-qwen3-vl-web-reproduction.md)。
 

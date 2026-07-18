@@ -7,3 +7,6 @@ LD_LIBRARY_PATH=./install/demo_Linux_aarch64/lib \
   /home/cat/rknn-llm-main/examples/multimodal_model_demo/data/rkllm/qwen3-vl-2b-instruct_w8a8_rk3588.rkllm \
   256 4096 1 rk3588 \
   "<|vision_start|>" "<|vision_end|>" "<|image_pad|>"
+  \
+
+  ^C(.venv) cat@lubancat:~/rknn-llm-main/examples/multimodal_model_demo/web$ ./run-web.sh   --port 8080   --enable-asr   --asr-device plughw:3,0
